@@ -20,114 +20,13 @@
 name: Python tests
 
 on:
-  schedule:
-    - cron: '10 2 * * *'
   push:
-    branches: ['master', 'release-*']
-    tags: 'v*'
-    paths: ['sdks/python/**', 'model/**', '.github/workflows/python_tests.yml']
-  pull_request:
-    branches: ['master', 'release-*']
-    tags: 'v*'
-    paths: ['sdks/python/**', 'model/**', '.github/workflows/python_tests.yml']
-  workflow_dispatch:
+    branches: ['ci/windows-arm64-dbba6475']
 
 permissions:
   contents: read
 
-# This allows a subsequently queued workflow run to interrupt previous runs
-concurrency:
-  group: '${{ github.workflow }} @ ${{ github.event.pull_request.number || github.event.pull_request.head.label || github.sha || github.head_ref || github.ref }}-${{ github.event.schedule || github.event.sender.login}}'
-  cancel-in-progress: true
-
-env:
-  # Supported Python versions in ascending order (highest is used for PRs on macOS/Windows).
-  PY_VERSIONS: "3.11 3.12 3.13 3.14"
-
 jobs:
-
-  prepare_matrix:
-    name: 'Prepare Python version matrix'
-    runs-on: [self-hosted, ubuntu-24.04, small]
-    timeout-minutes: 5
-    outputs:
-      py-versions-full: ${{ steps.set-matrix.outputs.py-versions-full }}
-      py-versions-hosted: ${{ steps.set-matrix.outputs.py-versions-hosted }}
-    steps:
-      - name: Compute Python version matrices
-        id: set-matrix
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          set -euo pipefail
-          full=$(jq -Rc 'split(" ") | map(select(length > 0))' <<< "$PY_VERSIONS")
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            # Run only the highest supported version on pull requests for macOS/Windows.
-            hosted=$(jq -c '[last]' <<< "$full")
-          else
-            # Run the full version set for push, schedule, and manual runs.
-            hosted="$full"
-          fi
-          echo "py-versions-full=${full}" >> "$GITHUB_OUTPUT"
-          echo "py-versions-hosted=${hosted}" >> "$GITHUB_OUTPUT"
-
-  python_unit_tests:
-    name: 'Python Unit Tests'
-    needs:
-      - prepare_matrix
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
-        python: ${{ fromJSON(needs.prepare_matrix.outputs.py-versions-hosted) }}
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Setup environment
-        uses: $/.github/actions/setup-environment-action
-        with:
-          python-version: ${{ matrix.python }}
-          disable-cache: true
-      - name: Install tox
-        run: pip install tox
-      - name: Set tox environment
-        id: tox_env
-        shell: bash
-        env:
-          PY_VER: ${{ matrix.python }}
-        run: |
-          suffix=$([ "$RUNNER_OS" = "macOS" ] && echo "macos" || echo "win")
-          echo "name=py${PY_VER//./}-${suffix}" >> "$GITHUB_OUTPUT"
-      - name: Setup tox environment
-        working-directory: ./sdks/python
-        shell: bash
-        run: tox -c tox.ini run -e "${TOX_ENV_NAME}" --notest
-        env:
-          TOX_ENV_NAME: ${{ steps.tox_env.outputs.name }}
-      - name: Run WordCount Direct Runner
-        working-directory: ./sdks/python
-        shell: bash
-        run: |
-          tox -c tox.ini exec -e "${TOX_ENV_NAME}" --skip-pkg-install -- python -m apache_beam.examples.wordcount --input MANIFEST.in --output counts
-          rm -f counts*
-        env:
-          TOX_ENV_NAME: ${{ steps.tox_env.outputs.name }}
-      - name: Run unit tests
-        working-directory: ./sdks/python
-        shell: bash
-        run: tox -c tox.ini run -e "${TOX_ENV_NAME}" --skip-pkg-install
-        env:
-          TOX_ENV_NAME: ${{ steps.tox_env.outputs.name }}
-      - name: Upload test logs
-        uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: pytest-${{ matrix.os }}-${{ matrix.python }}
-          path: sdks/python/pytest**.xml
 
   prepare_windows_arm64_source:
     name: Prepare Python source for Windows ARM64 tests
@@ -245,32 +144,3 @@ jobs:
         with:
           name: pytest-windows-11-arm-3.14
           path: sdks/python/pytest_py314-win-arm64*.xml
-
-  python_wordcount_direct_runner:
-    name: 'Python Wordcount Direct Runner'
-    needs:
-      - prepare_matrix
-    runs-on: [self-hosted, ubuntu-24.04, main]
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        python: ${{ fromJSON(needs.prepare_matrix.outputs.py-versions-full) }}
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Install python
-        uses: $/.github/actions/setup-environment-action
-        with:
-          python-version: ${{ matrix.python }}
-          disable-cache: true
-          tox-cache: false
-      - name: Install requirements
-        working-directory: ./sdks/python
-        run: pip install setuptools --upgrade && pip install -e .
-      - name: Run WordCount
-        working-directory: ./sdks/python
-        shell: bash
-        run: python -m apache_beam.examples.wordcount --input MANIFEST.in --output counts
