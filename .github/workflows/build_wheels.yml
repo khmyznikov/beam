@@ -20,8 +20,7 @@
 name: Build python source distribution and wheels
 
 on:
-  push:
-    branches: ['ci/windows-arm64-dbba6475']
+  workflow_dispatch:
 
 permissions:
   contents: read

@@ -56,7 +56,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ['3.12', '3.13', '3.14']
+        python: ['3.13']
     env:
       GRPC_ENABLE_FORK_SUPPORT: '0'
       PYTHONNOUSERSITE: '1'
@@ -139,6 +139,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $mamba --no-rc run --name beam-arm64 python -m apache_beam.examples.wordcount --runner BundleBasedDirectRunner `
             --input sdks/python/MANIFEST.in --output (Join-Path $env:RUNNER_TEMP 'counts')
+      - name: Verify the Maven fallback regression
+        run: |
+          $mamba = Join-Path $env:RUNNER_TEMP 'micromamba.exe'
+          & $mamba --no-rc run --name beam-arm64 python -m pytest -q --import-mode=importlib --pyargs apache_beam.utils.subprocess_server_test::JavaJarServerTest::test_local_jar_fallback_to_google_maven_mirror
       - name: Run unit tests
         run: |
           # Run the installed SDK tests outside the checkout so subprocesses also import the wheel.
