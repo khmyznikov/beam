@@ -146,17 +146,25 @@ jobs:
       - name: Verify the runner-owned Flatten regression
         working-directory: ./sdks
         run: go test ./go/pkg/beam/runners/prism/internal -run ^TestRunnerFlattenCompletesWithoutWorkerProgress$ -count=1
+      - name: Verify Partition uses source-built Prism
+        run: |
+          New-Item -ItemType Directory -Path sdks/build/beam-prism-regression | Out-Null
+          Set-Location -LiteralPath sdks/build/beam-prism-regression
+          $mamba = Join-Path $env:RUNNER_TEMP 'micromamba.exe'
+          $log = Join-Path $env:RUNNER_TEMP 'partition-regression.log'
+          & $mamba --no-rc run --name beam-arm64 python -m pytest -q -o log_cli=true --log-cli-level=INFO --import-mode=importlib --pyargs apache_beam.examples.snippets.transforms.elementwise.partition_test | Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $text = Get-Content -LiteralPath $log -Raw
+          if ($text -notmatch 'Prism binary path resolved to' -or $text -match 'Falling back to DirectRunner|Exception with PrismRunner|Pipeline failed on PrismRunner') {
+            throw 'Partition tests did not exclusively exercise source-built Prism.'
+          }
       - name: Run unit tests
         run: |
-          # Run the installed SDK tests outside the checkout so subprocesses also import the wheel.
-          $testDir = Join-Path $env:RUNNER_TEMP 'beam-unit-tests'
+          # Stay inside the Go module for Prism, but outside the Python source tree.
+          $testDir = Join-Path $env:GITHUB_WORKSPACE 'sdks\build\beam-unit-tests'
           New-Item -ItemType Directory -Path $testDir | Out-Null
           Copy-Item -LiteralPath 'sdks\python\pytest.ini', 'sdks\python\conftest.py', 'sdks\python\scripts\run_pytest.sh' -Destination $testDir
           Set-Location -LiteralPath $testDir
-          # Keep Prism's development build on the checkout while Python imports the wheel.
-          go work init (Join-Path $env:GITHUB_WORKSPACE 'sdks')
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $env:GOWORK = Join-Path $testDir 'go.work'
           $mamba = Join-Path $env:RUNNER_TEMP 'micromamba.exe'
           & $mamba --no-rc run --name beam-arm64 python -m apache_beam.examples.complete.autocomplete_test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -167,4 +175,4 @@ jobs:
         if: always()
         with:
           name: pytest-windows-11-arm-${{ matrix.python }}
-          path: ${{ runner.temp }}/beam-unit-tests/pytest_py*-win-arm64*.xml
+          path: sdks/build/beam-unit-tests/pytest_py*-win-arm64*.xml
