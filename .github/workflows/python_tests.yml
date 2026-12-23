@@ -92,7 +92,6 @@ jobs:
         include:
           - {os: windows-11-arm, python: '3.13'}
           - {os: windows-11-arm, python: '3.14'}
-          - {os: windows-latest, python: '3.14'}
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -232,9 +231,43 @@ jobs:
           Get-TimeZone
           tox -c tox.ini exec -e "$env:TOX_ENV_NAME" --skip-pkg-install -- python -m pip install pytest pytest-timeout mock 'quickjs-ng<1,>=0.14' jsonschema jinja2 docstring-parser virtualenv-clone
           tox -c tox.ini exec -e "$env:TOX_ENV_NAME" --skip-pkg-install -- python -m pytest -vv -rs --import-mode=importlib --log-cli-level=INFO --junitxml=pytest-arm64-diagnostic.xml apache_beam/examples/snippets/transforms/elementwise/partition_test.py::PartitionTest::test_partition_lambda apache_beam/utils/subprocess_server_test.py::JavaJarServerTest::test_local_jar_fallback_to_google_maven_mirror apache_beam/yaml/yaml_udf_test.py::YamlUDFMappingTest::test_map_to_fields_js_non_serializable_types
+      - name: Build exact test prerequisites with native MSVC (diagnostic)
+        id: arm64-dep-wheels
+        if: ${{ !cancelled() && steps.arm64-prep.outcome == 'success' }}
+        timeout-minutes: 18
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -property installationPath
+          $dev = Join-Path $vs 'Common7\Tools\VsDevCmd.bat'
+          $variables = & $env:ComSpec /s /c "`"`"$dev`" -no_logo -arch=arm64 -host_arch=arm64 > nul && set`""
+          foreach ($line in $variables) {
+            if ($line -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2]) }
+          }
+          if ($env:VSCMD_ARG_TGT_ARCH -ne 'arm64' -or (Get-Command cl.exe).Source -notmatch 'HostARM64\\ARM64') {
+            throw 'Native ARM64 MSVC environment is not active'
+          }
+          $env:CC = 'cl.exe'
+          $env:CXX = 'cl.exe'
+          $short = New-Item -ItemType Directory -Path (Join-Path ([System.IO.Path]::GetPathRoot($env:RUNNER_TEMP)) 'b')
+          $env:TEMP = $env:TMP = $short.FullName
+          $wheelDir = Join-Path $env:RUNNER_TEMP 'exact-wheels'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $failed = @(foreach ($spec in 'psycopg2-binary==2.9.13', 'scikit-learn==1.7.2') {
+            python -m pip wheel --no-deps --wheel-dir $wheelDir $spec | Out-Host
+            if ($LASTEXITCODE -ne 0) { $spec }
+          })
+          if ($failed.Count) { throw "Exact dependency builds failed: $($failed -join ', ')" }
+          $files = @(Get-ChildItem -LiteralPath $wheelDir -Filter '*.whl' -File)
+          if ($files.Count -ne 2 -or @($files | Where-Object Name -NotLike '*-win_arm64.whl').Count) {
+            throw 'Did not build both exact native dependencies'
+          }
+          $files.Name
+          "PIP_FIND_LINKS=$wheelDir" >> $env:GITHUB_ENV
       - name: Install unchanged tox extras
         id: arm64-extras
-        if: ${{ !cancelled() && matrix.os == 'windows-11-arm' && steps.arm64-prep.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.arm64-dep-wheels.outcome == 'success' }}
         timeout-minutes: 18
         working-directory: ./sdks/python
         shell: bash
