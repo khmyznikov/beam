@@ -17,38 +17,23 @@
 
 # To learn more about GitHub Actions in Apache Beam check the CI.md
 
-name: Python tests
+name: Python tests (shared tox diagnostic)
 
 on:
-  schedule:
-    - cron: '10 2 * * *'
   push:
-    branches: ['master', 'release-*']
-    tags: 'v*'
-    paths: ['sdks/python/**', 'model/**', '.github/workflows/python_tests.yml']
-  pull_request:
-    branches: ['master', 'release-*']
-    tags: 'v*'
-    paths: ['sdks/python/**', 'model/**', '.github/workflows/python_tests.yml']
-  workflow_dispatch:
+    branches: ['ci/windows-arm64-dbba6475']
 
 permissions:
   contents: read
 
-# This allows a subsequently queued workflow run to interrupt previous runs
-concurrency:
-  group: '${{ github.workflow }} @ ${{ github.event.pull_request.number || github.event.pull_request.head.label || github.sha || github.head_ref || github.ref }}-${{ github.event.schedule || github.event.sender.login}}'
-  cancel-in-progress: true
-
 env:
-  # Supported Python versions in ascending order (highest is used for PRs on macOS/Windows).
   PY_VERSIONS: "3.11 3.12 3.13 3.14"
 
 jobs:
 
   prepare_matrix:
     name: 'Prepare Python version matrix'
-    runs-on: [self-hosted, ubuntu-24.04, small]
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       py-versions-full: ${{ steps.set-matrix.outputs.py-versions-full }}
@@ -71,28 +56,56 @@ jobs:
           echo "py-versions-full=${full}" >> "$GITHUB_OUTPUT"
           echo "py-versions-hosted=${hosted}" >> "$GITHUB_OUTPUT"
 
+  prepare_windows_arm64_source:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - name: Build source distribution
+        working-directory: ./sdks/python
+        run: |
+          python -m pip install build
+          python -m build --sdist
+          mkdir -p apache-beam-source
+          tar -xzf dist/*.tar.gz -C apache-beam-source --strip-components=1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-arm64-test-source
+          path: sdks/python/apache-beam-source
+          if-no-files-found: error
+
   python_unit_tests:
     name: 'Python Unit Tests'
+    if: ${{ !cancelled() && needs.prepare_matrix.result == 'success' }}
     needs:
       - prepare_matrix
+      - prepare_windows_arm64_source
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
-        python: ${{ fromJSON(needs.prepare_matrix.outputs.py-versions-hosted) }}
+        include:
+          - {os: windows-11-arm, python: '3.13'}
+          - {os: windows-11-arm, python: '3.14'}
+          - {os: windows-latest, python: '3.14'}
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Setup environment
+        if: matrix.os != 'windows-11-arm'
         uses: $/.github/actions/setup-environment-action
         with:
           python-version: ${{ matrix.python }}
           disable-cache: true
       - name: Install tox
+        if: matrix.os != 'windows-11-arm'
         run: pip install tox
       - name: Set tox environment
         id: tox_env
@@ -102,7 +115,97 @@ jobs:
         run: |
           suffix=$([ "$RUNNER_OS" = "macOS" ] && echo "macos" || echo "win")
           echo "name=py${PY_VER//./}-${suffix}" >> "$GITHUB_OUTPUT"
+          echo "wheel=cp${PY_VER//./}-win_arm64" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v7
+        if: matrix.os == 'windows-11-arm'
+        with:
+          python-version: ${{ matrix.python }}
+          architecture: arm64
+      - uses: actions/setup-go@v7
+        if: matrix.os == 'windows-11-arm'
+        with:
+          go-version-file: sdks/go.mod
+          cache-dependency-path: sdks/go.sum
+      - uses: actions/download-artifact@v8
+        if: matrix.os == 'windows-11-arm'
+        with:
+          name: windows-arm64-test-source
+          path: apache-beam-source
+      - uses: ./.github/actions/build-python-wheels
+        if: matrix.os == 'windows-11-arm'
+        with:
+          package-dir: apache-beam-source
+          output-dir: wheelhouse
+          build-identifiers: ${{ steps.tox_env.outputs.wheel }}
+          archs-linux: auto
+      - name: Prepare native Conda and generated checkout files
+        id: arm64-prep
+        if: matrix.os == 'windows-11-arm'
+        shell: pwsh
+        env:
+          TOX_ENV_NAME: ${{ steps.tox_env.outputs.name }}
+          PYTHON_VERSION: ${{ matrix.python }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $wheels = @(Get-ChildItem -LiteralPath wheelhouse -Filter '*.whl' -File)
+          if ($wheels.Count -ne 1) { throw 'Expected one native wheel' }
+          $wheel = $wheels[0]
+          $env:BEAM_TEST_WHEEL = $wheel.FullName
+          @'
+          import os
+          import pathlib
+          import shutil
+          import zipfile
+
+          target = pathlib.Path('sdks/python')
+          prefixes = ('apache_beam/portability/api/', 'apache_beam/transforms/xlang/',
+                      'apache_beam/yaml/docs/')
+          with zipfile.ZipFile(os.environ['BEAM_TEST_WHEEL']) as wheel:
+              for entry in wheel.infolist():
+                  name = entry.filename
+                  if entry.is_dir() or not (name.startswith(prefixes) or
+                                           name.startswith('apache_beam/') and name.endswith('.pyd')):
+                      continue
+                  path = target / name
+                  if path.exists():
+                      continue
+                  path.parent.mkdir(parents=True, exist_ok=True)
+                  with wheel.open(entry) as src, path.open('xb') as dest:
+                      shutil.copyfileobj(src, dest)
+          assert (target / 'apache_beam/portability/api/standard_coders.yaml').is_file()
+          '@ | python -
+          git diff --exit-code -- sdks
+
+          $mamba = Join-Path $env:RUNNER_TEMP 'micromamba.exe'
+          if (!(Test-Path -LiteralPath $mamba)) {
+            Invoke-WebRequest -Uri 'https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-1/micromamba-win-arm64.exe' -OutFile $mamba
+          }
+          if ((Get-FileHash -LiteralPath $mamba).Hash -ne '55fa6d8005c971be0271f5e697ca46cdeb864546d1bcdfbb82bcbc1778ab8b00') {
+            throw 'Micromamba SHA-256 mismatch'
+          }
+          $env:MAMBA_ROOT_PREFIX = Join-Path $env:RUNNER_TEMP 'beam-mamba'
+          $prefix = Join-Path $env:RUNNER_TEMP 'probe'
+          & $mamba --no-rc create --yes --override-channels -c https://conda.anaconda.org/main --platform win-arm64 --prefix $prefix `
+            "python=$env:PYTHON_VERSION" 'grpcio=1.85.1' 'pyarrow=26.0.1=cpu*' 'arrow-cpp=26.0.1=cpu*' 'pandas=2.3.3' 'protobuf=7.35.1' 'crcmod=1.7' 'libpq' pip
+          & $mamba --no-rc run --prefix $prefix python -m pip install $wheel.FullName tox
+          & $mamba --no-rc run --prefix $prefix python -m pip check
+          (Join-Path $prefix 'Library\bin'), (Join-Path $prefix 'Scripts'), $prefix >> $env:GITHUB_PATH
+          "BEAM_TEST_WHEEL=$($wheel.FullName)" >> $env:GITHUB_ENV
+          "TOX_OVERRIDE=testenv:$env:TOX_ENV_NAME.base_python=$prefix\python.exe;testenv:$env:TOX_ENV_NAME.system_site_packages=true;testenv:$env:TOX_ENV_NAME.pass_env+=PIP_ONLY_BINARY" >> $env:GITHUB_ENV
+          'PIP_ONLY_BINARY=grpcio' >> $env:GITHUB_ENV
+      - name: Set up existing tox environment for the WordCount diagnostic
+        id: arm64-tox-smoke
+        if: matrix.os == 'windows-11-arm'
+        working-directory: ./sdks/python
+        shell: bash
+        env:
+          TOX_ENV_NAME: ${{ steps.tox_env.outputs.name }}
+        run: |
+          tox config -c tox.ini -e "${TOX_ENV_NAME}" -k base_python system_site_packages pass_env extras
+          tox -c tox.ini run -e "${TOX_ENV_NAME}" --notest --skip-pkg-install
+          tox -c tox.ini exec -e "${TOX_ENV_NAME}" --skip-pkg-install -- python -c "import sysconfig, apache_beam; from apache_beam.utils import windowed_value; assert sysconfig.get_platform() == 'win-arm64'; assert windowed_value.__file__.lower().endswith('-win_arm64.pyd'); print(apache_beam.__file__, windowed_value.__file__)"
       - name: Setup tox environment
+        if: matrix.os != 'windows-11-arm'
         working-directory: ./sdks/python
         shell: bash
         run: tox -c tox.ini run -e "${TOX_ENV_NAME}" --notest
@@ -116,7 +219,30 @@ jobs:
           rm -f counts*
         env:
           TOX_ENV_NAME: ${{ steps.tox_env.outputs.name }}
+      - name: Check existing Windows regression cases (diagnostic)
+        if: ${{ !cancelled() && matrix.os == 'windows-11-arm' && steps.arm64-tox-smoke.outcome == 'success' }}
+        timeout-minutes: 10
+        working-directory: ./sdks/python
+        shell: pwsh
+        env:
+          TOX_ENV_NAME: ${{ steps.tox_env.outputs.name }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          Set-TimeZone -Id UTC
+          Get-TimeZone
+          tox -c tox.ini exec -e "$env:TOX_ENV_NAME" --skip-pkg-install -- python -m pip install pytest pytest-timeout mock 'quickjs-ng<1,>=0.14' jsonschema jinja2 docstring-parser virtualenv-clone
+          tox -c tox.ini exec -e "$env:TOX_ENV_NAME" --skip-pkg-install -- python -m pytest -vv -rs --import-mode=importlib --log-cli-level=INFO --junitxml=pytest-arm64-diagnostic.xml apache_beam/examples/snippets/transforms/elementwise/partition_test.py::PartitionTest::test_partition_lambda apache_beam/utils/subprocess_server_test.py::JavaJarServerTest::test_local_jar_fallback_to_google_maven_mirror apache_beam/yaml/yaml_udf_test.py::YamlUDFMappingTest::test_map_to_fields_js_non_serializable_types
+      - name: Install unchanged tox extras
+        id: arm64-extras
+        if: ${{ !cancelled() && matrix.os == 'windows-11-arm' && steps.arm64-prep.outcome == 'success' }}
+        timeout-minutes: 18
+        working-directory: ./sdks/python
+        shell: bash
+        env:
+          TOX_ENV_NAME: ${{ steps.tox_env.outputs.name }}
+        run: tox -c tox.ini run -e "${TOX_ENV_NAME}" --installpkg "${BEAM_TEST_WHEEL}" --notest
       - name: Run unit tests
+        if: ${{ !cancelled() && (matrix.os != 'windows-11-arm' && success() || steps.arm64-extras.outcome == 'success') }}
         working-directory: ./sdks/python
         shell: bash
         run: tox -c tox.ini run -e "${TOX_ENV_NAME}" --skip-pkg-install
@@ -128,32 +254,3 @@ jobs:
         with:
           name: pytest-${{ matrix.os }}-${{ matrix.python }}
           path: sdks/python/pytest**.xml
-
-  python_wordcount_direct_runner:
-    name: 'Python Wordcount Direct Runner'
-    needs:
-      - prepare_matrix
-    runs-on: [self-hosted, ubuntu-24.04, main]
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        python: ${{ fromJSON(needs.prepare_matrix.outputs.py-versions-full) }}
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Install python
-        uses: $/.github/actions/setup-environment-action
-        with:
-          python-version: ${{ matrix.python }}
-          disable-cache: true
-          tox-cache: false
-      - name: Install requirements
-        working-directory: ./sdks/python
-        run: pip install setuptools --upgrade && pip install -e .
-      - name: Run WordCount
-        working-directory: ./sdks/python
-        shell: bash
-        run: python -m apache_beam.examples.wordcount --input MANIFEST.in --output counts

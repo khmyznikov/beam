@@ -20,8 +20,25 @@
 name: Build python source distribution and wheels
 
 on:
+  schedule:
+    - cron: '10 2 * * *'
   push:
-    branches: ['ci/windows-arm64-dbba6475']
+    branches: ['master', 'release-*']
+    tags: 'v*'
+    paths: ['sdks/python/**', 'model/**', 'release/**']
+  pull_request:
+    branches: ['master', 'release-*']
+    paths: ['sdks/python/**', 'model/**', 'release/**', '.github/workflows/build_wheels.yml', '.github/actions/build-python-wheels/**']
+  workflow_dispatch:
+
+# This allows a subsequently queued workflow run to interrupt previous runs
+concurrency:
+  group: '${{ github.workflow }} @ ${{ github.event.pull_request.number || github.event.pull_request.head.label || github.sha || github.head_ref || github.ref }}-${{ github.event.schedule || github.event.sender.login}}'
+  cancel-in-progress: true
+
+env:
+  # Use github.* context; workflow env is not bash-evaluated.
+  GCP_PATH: "gs://${{ secrets.GCP_PYTHON_WHEELS_BUCKET }}/${{ github.ref_name }}/${{ github.sha }}-${{ github.run_id }}/"
 
 permissions:
   contents: read
@@ -31,7 +48,7 @@ jobs:
   check_env_variables:
     timeout-minutes: 5
     name: "Check environment variables"
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, ubuntu-24.04, main]
     env:
       EVENT_NAME: ${{ github.event_name }}
       PY_VERSIONS_FULL: "cp311-* cp312-* cp313-* cp314-*"
@@ -68,7 +85,7 @@ jobs:
           echo "py-versions-full=$PY_VERSIONS_FULL" >> $GITHUB_OUTPUT
 
   build_source:
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, ubuntu-24.04, main]
     name: Build python source distribution
     outputs:
       is_rc: ${{ steps.is_rc.outputs.is_rc }}
@@ -85,7 +102,7 @@ jobs:
       - name: Get tag
         id: get_tag
         run: |
-          echo "TAG=v2.80.0-RC1" >> $GITHUB_OUTPUT
+          echo "TAG=${GITHUB_REF#refs/*/}" >> $GITHUB_OUTPUT
       - name: Check whether an -RC tag was applied to the commit.
         id: is_rc
         run: |
@@ -102,9 +119,6 @@ jobs:
           RELEASE_VERSION=$(sed -n "s/^v\(.*\)-RC[0-9]/\1/p" temp)
           echo "RC_NUM=$RC_NUM" >> $GITHUB_OUTPUT
           echo "RELEASE_VERSION=$RELEASE_VERSION" >> $GITHUB_OUTPUT
-      - name: Simulate the release branch SDK version
-        working-directory: ./sdks/python
-        run: sed -i "s/2\.80\.0\.dev/2.80.0/" apache_beam/version.py
       - name: Build source
         working-directory: ./sdks/python
         run: pip install -U build && python -m build --sdist
@@ -178,6 +192,34 @@ jobs:
           name: source_zip_rc${{ steps.get_rc_version.outputs.RC_NUM }}
           path: sdks/python/dist
 
+
+  prepare_gcs:
+    name: Prepare GCS
+    needs:
+      - build_source
+      - check_env_variables
+    runs-on: [self-hosted, ubuntu-24.04, main]
+    if: needs.check_env_variables.outputs.gcp-variables-set == 'true' && github.event_name != 'pull_request'
+    steps:
+      - name: Remove existing files on GCS bucket
+        run: gcloud storage rm -r ${GCP_PATH} || true
+
+  upload_source_to_gcs:
+    name: Upload python source distribution to GCS bucket
+    needs:
+      - prepare_gcs
+      - check_env_variables
+    runs-on: [self-hosted, ubuntu-24.04, main]
+    if: needs.check_env_variables.outputs.gcp-variables-set == 'true'
+    steps:
+      - name: Download compressed sources from artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: source_zip
+          path: source/
+      - name: Copy sources to GCS bucket
+        run: gcloud storage cp -r --predefined-acl=publicRead source/* ${GCP_PATH}
+
   build_wheels:
     name: Build python wheels on ${{ matrix.os_python.arch }} for ${{ matrix.os_python.os }}
     needs:
@@ -189,7 +231,11 @@ jobs:
       fail-fast: false
       matrix:
         os_python: [
-          {"os": "windows-11-arm", "runner": "windows-11-arm", "python": "${{ github.event_name == 'pull_request' && 'cp314-win_arm64' || 'cp312-win_arm64 cp313-win_arm64 cp314-win_arm64' }}", arch: "arm64", cibw_archs: "auto", bootstrap_python: "3.14", bootstrap_arch: "arm64" }
+          {"os": "ubuntu-24.04", "runner": [self-hosted, ubuntu-24.04, main], "python": "${{ needs.check_env_variables.outputs.py-versions-full }}", arch: "auto" },
+          {"os": "macos-15", "runner": "macos-15", "python": "${{ needs.check_env_variables.outputs.py-versions-test }}", arch: "auto" },
+          {"os": "windows-latest", "runner": "windows-latest", "python": "${{ needs.check_env_variables.outputs.py-versions-test }}", arch: "auto" },
+          {"os": "windows-11-arm", "runner": "windows-11-arm", "python": "${{ github.event_name == 'pull_request' && 'cp314-win_arm64' || 'cp312-win_arm64 cp313-win_arm64 cp314-win_arm64' }}", arch: "arm64", cibw_archs: "auto", bootstrap_python: "3.14", bootstrap_arch: "arm64" },
+          {"os": "ubuntu-24.04", "runner": "ubuntu-24.04-arm", "python": "${{ needs.check_env_variables.outputs.py-versions-test }}", arch: "aarch64", cibw_archs: "auto" }
         ]
     steps:
     - name: Checkout GitHub Actions
@@ -247,3 +293,80 @@ jobs:
       with:
         name: wheelhouse-rc${{ needs.build_source.outputs.rc_num }}-${{ matrix.os_python.os }}${{ (matrix.os_python.arch == 'aarch64' && '-aarch64') || '' }}
         path: apache-beam-source-rc/wheelhouse/
+
+  upload_wheels_to_gcs:
+    name: Upload wheels to GCS bucket
+    needs:
+      - build_wheels
+      - prepare_gcs
+      - check_env_variables
+    runs-on: [self-hosted, ubuntu-24.04, main]
+    if: needs.check_env_variables.outputs.gcp-variables-set == 'true' && github.event_name != 'pull_request'
+    steps:
+    - name: Download wheels from artifacts
+      uses: actions/download-artifact@v8
+      with:
+        pattern: wheelhouse-*
+        merge-multiple: true
+        path: wheelhouse/
+    - name: Copy wheels to GCS bucket
+      run: gcloud storage cp -r --predefined-acl=publicRead wheelhouse/* ${GCP_PATH}
+    - name: Create github action information file on GCS bucket
+      run: |
+        cat > github_action_info <<EOF
+        GITHUB_WORKFLOW=$GITHUB_WORKFLOW
+        GITHUB_RUN_ID=$GITHUB_RUN_ID
+        GITHUB_RUN_NUMBER=$GITHUB_RUN_NUMBER
+        GITHUB_ACTION=$GITHUB_ACTION
+        GITHUB_ACTOR=$GITHUB_ACTOR
+        GITHUB_REPOSITORY=$GITHUB_REPOSITORY
+        GITHUB_EVENT_NAME=$GITHUB_EVENT_NAME
+        GITHUB_SHA=$GITHUB_SHA
+        GITHUB_REF=$GITHUB_REF
+        # only for forked repositiories
+        GITHUB_HEAD_REF=$GITHUB_HEAD_REF
+        GITHUB_BASE_REF=$GITHUB_BASE_REF
+        EOF
+        echo $(cat github_action_info)
+        gcloud storage cp --predefined-acl=publicRead github_action_info ${GCP_PATH}
+    - name: Upload GitHub event file to GCS bucket
+      run: gcloud storage cp --predefined-acl=publicRead ${GITHUB_EVENT_PATH} ${GCP_PATH}
+
+  list_files_on_gcs:
+    name: List files on Google Cloud Storage Bucket
+    needs:
+     - upload_wheels_to_gcs
+     - check_env_variables
+    runs-on: [self-hosted, ubuntu-24.04, main]
+    if: needs.check_env_variables.outputs.gcp-variables-set == 'true' && github.event_name != 'pull_request'
+    steps:
+    - name: List file on Google Cloud Storage Bucket
+      run: gcloud storage ls "${GCP_PATH}*"
+
+  branch_repo_nightly:
+    permissions:
+      contents: write
+    name: Branch repo nightly
+    needs:
+      - build_source
+      - build_wheels
+    runs-on: [self-hosted, ubuntu-24.04, main]
+    timeout-minutes: 60
+    if: github.repository_owner == 'apache' && github.event_name == 'schedule'
+    steps:
+      - name: Checkout code on master branch
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: true
+          submodules: recursive
+      - name: Branch commit
+        run: |
+          BRANCH_NAME=${GITHUB_REF##*/}
+          echo "Updating nightly-${BRANCH_NAME}"
+          git branch -f nightly-${BRANCH_NAME} HEAD
+      - name: Push branch
+        uses: ./.github/actions/github-push-action
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          force: true
+          branch: nightly-${{ github.ref }}
