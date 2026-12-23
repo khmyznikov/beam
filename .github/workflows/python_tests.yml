@@ -21,7 +21,7 @@ name: Python tests (shared tox diagnostic)
 
 on:
   push:
-    branches: ['ci/windows-arm64-dbba6475']
+    branches: ['ci/windows-arm64-tox-312']
 
 permissions:
   contents: read
@@ -90,8 +90,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: windows-11-arm, python: '3.13'}
-          - {os: windows-11-arm, python: '3.14'}
+          - {os: windows-11-arm, python: '3.12'}
+          - {os: windows-latest, python: '3.14'}
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
