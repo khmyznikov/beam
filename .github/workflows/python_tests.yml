@@ -21,7 +21,7 @@ name: Python tests (shared tox diagnostic)
 
 on:
   push:
-    branches: ['ci/windows-arm64-dbba6475']
+    branches: ['ci/windows-arm64-shared-tests']
 
 permissions:
   contents: read
@@ -42,7 +42,7 @@ jobs:
       - name: Compute Python version matrices
         id: set-matrix
         env:
-          EVENT_NAME: ${{ github.event_name }}
+          EVENT_NAME: pull_request
         run: |
           set -euo pipefail
           full=$(jq -Rc 'split(" ") | map(select(length > 0))' <<< "$PY_VERSIONS")
@@ -89,9 +89,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {os: windows-11-arm, python: '3.13'}
-          - {os: windows-11-arm, python: '3.14'}
+        os: [windows-11-arm]
+        python: ${{ fromJSON(needs.prepare_matrix.outputs.py-versions-hosted) }}
+        exclude:
+          - os: windows-11-arm
+            python: '3.11'
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -138,7 +140,6 @@ jobs:
           build-identifiers: ${{ steps.tox_env.outputs.wheel }}
           archs-linux: auto
       - name: Prepare native Conda and generated checkout files
-        id: arm64-prep
         if: matrix.os == 'windows-11-arm'
         shell: pwsh
         env:
@@ -174,6 +175,7 @@ jobs:
           assert (target / 'apache_beam/portability/api/standard_coders.yaml').is_file()
           '@ | python -
           git diff --exit-code -- sdks
+          Set-TimeZone -Id UTC
 
           $mamba = Join-Path $env:RUNNER_TEMP 'micromamba.exe'
           if (!(Test-Path -LiteralPath $mamba)) {
@@ -192,48 +194,8 @@ jobs:
           "BEAM_TEST_WHEEL=$($wheel.FullName)" >> $env:GITHUB_ENV
           "TOX_OVERRIDE=testenv:$env:TOX_ENV_NAME.base_python=$prefix\python.exe;testenv:$env:TOX_ENV_NAME.system_site_packages=true;testenv:$env:TOX_ENV_NAME.pass_env+=PIP_ONLY_BINARY" >> $env:GITHUB_ENV
           'PIP_ONLY_BINARY=grpcio' >> $env:GITHUB_ENV
-      - name: Set up existing tox environment for the WordCount diagnostic
-        id: arm64-tox-smoke
+      - name: Build missing Windows ARM64 test dependencies
         if: matrix.os == 'windows-11-arm'
-        working-directory: ./sdks/python
-        shell: bash
-        env:
-          TOX_ENV_NAME: ${{ steps.tox_env.outputs.name }}
-        run: |
-          tox config -c tox.ini -e "${TOX_ENV_NAME}" -k base_python system_site_packages pass_env extras
-          tox -c tox.ini run -e "${TOX_ENV_NAME}" --notest --skip-pkg-install
-          tox -c tox.ini exec -e "${TOX_ENV_NAME}" --skip-pkg-install -- python -c "import sysconfig, apache_beam; from apache_beam.utils import windowed_value; assert sysconfig.get_platform() == 'win-arm64'; assert windowed_value.__file__.lower().endswith('-win_arm64.pyd'); print(apache_beam.__file__, windowed_value.__file__)"
-      - name: Setup tox environment
-        if: matrix.os != 'windows-11-arm'
-        working-directory: ./sdks/python
-        shell: bash
-        run: tox -c tox.ini run -e "${TOX_ENV_NAME}" --notest
-        env:
-          TOX_ENV_NAME: ${{ steps.tox_env.outputs.name }}
-      - name: Run WordCount Direct Runner
-        working-directory: ./sdks/python
-        shell: bash
-        run: |
-          tox -c tox.ini exec -e "${TOX_ENV_NAME}" --skip-pkg-install -- python -m apache_beam.examples.wordcount --input MANIFEST.in --output counts
-          rm -f counts*
-        env:
-          TOX_ENV_NAME: ${{ steps.tox_env.outputs.name }}
-      - name: Check existing Windows regression cases (diagnostic)
-        if: ${{ !cancelled() && matrix.os == 'windows-11-arm' && steps.arm64-tox-smoke.outcome == 'success' }}
-        timeout-minutes: 10
-        working-directory: ./sdks/python
-        shell: pwsh
-        env:
-          TOX_ENV_NAME: ${{ steps.tox_env.outputs.name }}
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          Set-TimeZone -Id UTC
-          Get-TimeZone
-          tox -c tox.ini exec -e "$env:TOX_ENV_NAME" --skip-pkg-install -- python -m pip install pytest pytest-timeout mock 'quickjs-ng<1,>=0.14' jsonschema jinja2 docstring-parser virtualenv-clone
-          tox -c tox.ini exec -e "$env:TOX_ENV_NAME" --skip-pkg-install -- python -m pytest -vv -rs --import-mode=importlib --log-cli-level=INFO --junitxml=pytest-arm64-diagnostic.xml apache_beam/examples/snippets/transforms/elementwise/partition_test.py::PartitionTest::test_partition_lambda apache_beam/utils/subprocess_server_test.py::JavaJarServerTest::test_local_jar_fallback_to_google_maven_mirror apache_beam/yaml/yaml_udf_test.py::YamlUDFMappingTest::test_map_to_fields_js_non_serializable_types
-      - name: Build exact test prerequisites with native MSVC (diagnostic)
-        id: arm64-dep-wheels
-        if: ${{ !cancelled() && steps.arm64-prep.outcome == 'success' }}
         timeout-minutes: 18
         shell: pwsh
         run: |
@@ -262,29 +224,36 @@ jobs:
           $short = New-Item -ItemType Directory -Path (Join-Path ([System.IO.Path]::GetPathRoot($env:RUNNER_TEMP)) 'b')
           $env:TEMP = $env:TMP = $short.FullName
           $wheelDir = Join-Path $env:RUNNER_TEMP 'exact-wheels'
-          $PSNativeCommandUseErrorActionPreference = $false
-          $failed = @(foreach ($spec in 'psycopg2-binary==2.9.13', 'scikit-learn==1.7.2') {
-            python -m pip wheel --no-deps --wheel-dir $wheelDir $spec | Out-Host
-            if ($LASTEXITCODE -ne 0) { $spec }
-          })
-          if ($failed.Count) { throw "Exact dependency builds failed: $($failed -join ', ')" }
+          # These versions satisfy the SDK's test requirements, but lack native wheels.
+          foreach ($spec in 'psycopg2-binary==2.9.13', 'scikit-learn==1.7.2') {
+            python -m pip wheel --no-deps --wheel-dir $wheelDir $spec
+          }
           $files = @(Get-ChildItem -LiteralPath $wheelDir -Filter '*.whl' -File)
           if ($files.Count -ne 2 -or @($files | Where-Object Name -NotLike '*-win_arm64.whl').Count) {
             throw 'Did not build both exact native dependencies'
           }
           $files.Name
           "PIP_FIND_LINKS=$wheelDir" >> $env:GITHUB_ENV
-      - name: Install unchanged tox extras
-        id: arm64-extras
-        if: ${{ !cancelled() && steps.arm64-dep-wheels.outcome == 'success' }}
-        timeout-minutes: 18
+      - name: Setup tox environment
         working-directory: ./sdks/python
         shell: bash
+        run: |
+          package=()
+          if [[ -n "${BEAM_TEST_WHEEL:-}" ]]; then
+            package=(--installpkg "$BEAM_TEST_WHEEL")
+          fi
+          tox -c tox.ini run -e "${TOX_ENV_NAME}" --notest "${package[@]}"
         env:
           TOX_ENV_NAME: ${{ steps.tox_env.outputs.name }}
-        run: tox -c tox.ini run -e "${TOX_ENV_NAME}" --installpkg "${BEAM_TEST_WHEEL}" --notest
+      - name: Run WordCount Direct Runner
+        working-directory: ./sdks/python
+        shell: bash
+        run: |
+          tox -c tox.ini exec -e "${TOX_ENV_NAME}" --skip-pkg-install -- python -m apache_beam.examples.wordcount --input MANIFEST.in --output counts
+          rm -f counts*
+        env:
+          TOX_ENV_NAME: ${{ steps.tox_env.outputs.name }}
       - name: Run unit tests
-        if: ${{ !cancelled() && (matrix.os != 'windows-11-arm' && success() || steps.arm64-extras.outcome == 'success') }}
         working-directory: ./sdks/python
         shell: bash
         run: tox -c tox.ini run -e "${TOX_ENV_NAME}" --skip-pkg-install
